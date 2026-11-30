@@ -36,7 +36,8 @@ test("20 users share within firms, remain isolated across firms, and keep person
     passwordHash: `pbkdf2$210000$${salt}$${hash}`,
     role: "user",
     displayName: `Synthetic user ${i}`,
-    tenantId: i < USER_COUNT / 2 ? "rag-tax-ai" : "firm-b",
+    // Two real firms. Users with no firm (the default tenant) share nothing; see server-isolation.
+    tenantId: i < USER_COUNT / 2 ? "firm-a" : "firm-b",
     active: true,
   }));
   fs.writeFileSync(path.join(dataDir, "users.json"), JSON.stringify({ users, budgetGroups: [] }));

@@ -48,6 +48,7 @@ before(async () => {
     users: [
       { username: "admin_t", passwordHash: hashPassword("AdminTest12345!"), role: "admin", displayName: "Admin", tenantId: "rag-tax-ai", active: true },
       { username: "ana_t", passwordHash: hashPassword("AnaTest12345678"), role: "user", displayName: "Ana", tenantId: "rag-tax-ai", active: true },
+      { username: "beto_t", passwordHash: hashPassword("BetoTest1234567"), role: "user", displayName: "Beto", tenantId: "rag-tax-ai", active: true },
       { username: "pilot_t", passwordHash: hashPassword("PilotTest123456"), role: "user", displayName: "Pilot", tenantId: "otrafirma", active: true },
       { username: "boss_t", passwordHash: hashPassword("BossTest1234567"), role: "firm_admin", displayName: "Boss", tenantId: "otrafirma", active: true },
     ],
@@ -117,10 +118,12 @@ test("FIRMA EXTERNA: ve absolutamente todo vacío", async () => {
   assert.strictEqual(((await api("pilot_t", "GET", "/api/deadlines")).json.upcoming || []).length, 0);
 });
 
-test("MISMA FIRMA: comparte los datos del equipo", async () => {
-  assert.strictEqual((await api("ana_t", "GET", "/api/clients")).json.clients.length, 1);
-  assert.ok((await api("ana_t", "GET", "/api/sessions")).json.sessions.length >= 1);
-  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 1);
+// Sin firma (tenant por defecto) nadie comparte: ana no ve lo que cargo otro usuario sin firma.
+// Compartir es de una firma de verdad (pilot_t y boss_t, mas abajo).
+test("SIN FIRMA: no ve los datos de otro usuario sin firma", async () => {
+  assert.strictEqual((await api("ana_t", "GET", "/api/clients")).json.clients.length, 0);
+  assert.strictEqual((await api("ana_t", "GET", "/api/sessions")).json.sessions.length, 0);
+  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 0);
 });
 
 test("salud: /api/admin/health responde a admin y rechaza a usuarios", async () => {
@@ -156,7 +159,7 @@ test("firm_admin: gestiona SOLO su firma, sin poderes globales", async () => {
 test("sin contaminación cruzada al crear en la otra firma", async () => {
   await api("pilot_t", "POST", "/api/clients", { name: "Cliente Del Piloto Inc", returnType: "1040" });
   assert.strictEqual((await api("pilot_t", "GET", "/api/clients")).json.clients.length, 1);
-  assert.strictEqual((await api("ana_t", "GET", "/api/clients")).json.clients.length, 1);
+  assert.strictEqual((await api("ana_t", "GET", "/api/clients")).json.clients.length, 0);
   assert.strictEqual((await api("admin_t", "GET", "/api/clients")).json.clients.length, 2); // admin ve todo
 });
 
@@ -184,10 +187,27 @@ test("biblioteca, aprendizaje, feedback y tracker quedan aislados por firma", as
   assert.strictEqual((await api("pilot_t", "GET", "/api/library")).json.documents.length, 0);
   assert.strictEqual((await api("boss_t", "GET", "/api/learning")).json.globalCorrections.length, 0);
   assert.strictEqual((await api("pilot_t", "GET", "/api/feedback")).json.entries.length, 0);
-  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 1);
+  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 0);
   assert.strictEqual((await api("pilot_t", "GET", "/api/tracker")).json.tasks.length, 1);
   assert.strictEqual((await api("boss_t", "POST", "/api/library", { title: "Referencia B", content: "Solo firma B" })).status, 200);
   assert.deepStrictEqual((await api("ana_t", "GET", "/api/library")).json.documents.map((d) => d.title), ["Referencia privada"]);
+});
+
+test("SIN FIRMA: el feedback de uno no lo ve otro ni entra como regla para todos", async () => {
+  await login("beto_t", "BetoTest1234567");
+  const texts = async (user) => (await api(user, "GET", "/api/feedback")).json.entries.map((e) => e.preparerCorrection);
+  assert.deepStrictEqual(await texts("ana_t"), ["Feedback privado A"]);
+  assert.deepStrictEqual(await texts("beto_t"), []);
+  assert.strictEqual((await api("beto_t", "GET", "/api/feedback/stats")).json.totalEntries, 0);
+  assert.ok((await texts("admin_t")).includes("Feedback privado A"), "los duenos ven todo");
+  const posted = await api("beto_t", "POST", "/api/feedback", { tab: "review", preparerCorrection: "Regla de Beto", learnFromThis: true });
+  assert.strictEqual(posted.status, 200);
+  assert.deepStrictEqual(posted.json.feedback.entries.map((e) => e.preparerCorrection), ["Regla de Beto"]);
+  assert.strictEqual(posted.json.entry.addedToLearning, false, "sin firma no se vuelve regla global");
+  const learning = (await api("admin_t", "GET", "/api/learning")).json;
+  assert.ok(!JSON.stringify(learning.globalCorrections).includes("Regla de Beto"));
+  const anaEntry = (await api("ana_t", "GET", "/api/feedback")).json.entries[0];
+  assert.strictEqual((await api("beto_t", "POST", `/api/feedback/${anaEntry.id}/learn`)).status, 404);
 });
 
 test("varios usuarios pueden crear clientes a la vez sin perder registros", async () => {
@@ -204,7 +224,7 @@ test("la escritura simultánea del tracker conserva todas las tareas de la firma
   assert.ok(results.every((result) => result.status === 200));
   const tasks = (await api("pilot_t", "GET", "/api/tracker")).json.tasks;
   assert.strictEqual(tasks.filter((task) => task.title.startsWith("Tarea concurrente")).length, 8);
-  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 1);
+  assert.strictEqual((await api("ana_t", "GET", "/api/tracker")).json.tasks.length, 0);
 });
 
 test("desactivar un usuario invalida inmediatamente su sesión existente", async () => {

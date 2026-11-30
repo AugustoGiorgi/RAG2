@@ -187,3 +187,17 @@ test("salir de Waiting on client aparta los borradores; volver pide el mail del 
   assert.deepStrictEqual([waiting.json.notice.waitingClient.email, waiting.json.notice.waitingClient.since], ["other@client.example", today]);
   assert.strictEqual((await api("POST", `/api/notices/tracker/${id}/followups/nope/send`, {})).status, 404);
 });
+
+test("tres notices guardados seguidos reciben sus tres avisos enseguida, no uno solo", async () => {
+  const before = mails.length;
+  const cases = [["burst1@example.com", nt.addDays(today, -2)], ["burst2@example.com", today], ["burst3@example.com", nt.addDays(today, 5)]];
+  for (const [email, due] of cases) {
+    const created = await api("POST", "/api/notices/tracker", { clientName: `Burst ${email}`, assignee: { type: "email", email }, analysis: { noticeType: "CP501", responseDueDate: due } });
+    assert.strictEqual(created.status, 200);
+  }
+  const arrived = await waitFor(() => {
+    const to = mails.slice(before).map((mail) => mail.to);
+    return cases.every(([email]) => to.includes(email)) ? to : null;
+  });
+  assert.ok(arrived, `llegaron solo a: ${mails.slice(before).map((mail) => mail.to).join(", ")}`);
+});

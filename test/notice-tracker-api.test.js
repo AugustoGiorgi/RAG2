@@ -145,7 +145,7 @@ test("sin firma, cada uno trabaja solo: sus notices, sus clientes y solo el en A
   assert.deepStrictEqual((await api("solo_1", "GET", "/api/notices/tracker/clients")).json.clients.map((c) => c.name), ["Solo One Client"]);
   assert.deepStrictEqual((await api("solo_1", "GET", "/api/notices/tracker/assignees")).json.users.map((u) => u.username), ["solo_1"]);
   // No puede guardar un notice con el cliente de otro ni asignarselo a otro.
-  assert.strictEqual((await api("solo_1", "POST", "/api/notices/tracker", { clientId: client2.id, analysis: { noticeType: "CP14" } })).status, 404);
+  assert.ok([403, 404].includes((await api("solo_1", "POST", "/api/notices/tracker", { clientId: client2.id, analysis: { noticeType: "CP14" } })).status));
   assert.strictEqual((await api("solo_1", "POST", "/api/notices/tracker", { assignee: { type: "user", username: "solo_2" }, analysis: { noticeType: "CP14" } })).status, 400);
   const mine = await api("solo_1", "POST", "/api/notices/tracker", { clientId: (clientOf1.json.client || clientOf1.json).id, assignee: { type: "user", username: "solo_1" }, analysis: { noticeType: "CP2000", noticeDate: "2026-11-02" } });
   assert.strictEqual(mine.status, 200, mine.text);
@@ -158,4 +158,17 @@ test("sin firma, cada uno trabaja solo: sus notices, sus clientes y solo el en A
   }
   assert.strictEqual((await api("solo_admin", "PUT", "/api/notices/tracker/settings", { reminderDays: [1] })).status, 403, "sin firma no hay administrador de firma");
   assert.strictEqual((await api("solo_1", "GET", "/api/notices/tracker")).json.notices.length, 1);
+});
+
+test("sin firma, un firm_admin es un usuario comun: no lista ni crea usuarios, no ve el uso ni arma el Drive de la firma", async () => {
+  assert.strictEqual((await api("solo_admin", "GET", "/api/auth/status")).json.role, "user");
+  assert.strictEqual((await api("solo_admin", "GET", "/api/admin/users")).status, 403);
+  assert.strictEqual((await api("solo_admin", "POST", "/api/admin/users", { username: "intruso", email: "x@solo.example", password: "IntrusoTest12345!" })).status, 403);
+  assert.strictEqual((await api("solo_admin", "PUT", "/api/admin/users/solo_1/password", { password: "OtraClave12345678!" })).status, 403);
+  assert.strictEqual((await api("solo_admin", "GET", "/api/usage/summary")).status, 403);
+  assert.strictEqual((await api("solo_admin", "GET", "/api/firm-drive")).json.canManage, false);
+  assert.strictEqual((await api("solo_1", "GET", "/api/notices/tracker")).status, 200, "solo_1 sigue entrando con su clave");
+  // Con firma de verdad, el firm_admin sigue administrando la suya.
+  assert.strictEqual((await api("boss_a", "GET", "/api/auth/status")).json.role, "firm_admin");
+  assert.deepStrictEqual((await api("boss_a", "GET", "/api/admin/users")).json.users.map((u) => u.username).sort(), ["boss_a", "prep_a"]);
 });

@@ -5684,15 +5684,18 @@ function getAuthUsers() {
     .map((user) => ({
       ...user,
       tenantId: String(user.tenantId || user.tenant_id || DEFAULT_TENANT_ID),
-      role: normalizeUserRole(user.role, user.username),
+      role: normalizeUserRole(user.role, user.username, user.tenantId || user.tenant_id || DEFAULT_TENANT_ID),
       displayName: String(user.displayName || user.username),
       spendLimitUsd: user.spendLimitUsd === undefined ? null : sanitizeSpendLimit(user.spendLimitUsd),
     }));
 }
 
-function normalizeUserRole(role, username) {
+// tenantId (optional): without a firm (the default tenant) there is no firm to administer, so a
+// "firm_admin" there acts as a plain user. Otherwise it would list, create and reset every
+// user without a firm, see their usage, and set a "firm" Drive that copies their reviews.
+function normalizeUserRole(role, username, tenantId) {
   if (role === "admin" || (!role && username === "augusto")) return "admin";
-  if (role === "firm_admin") return "firm_admin";
+  if (role === "firm_admin") return tenantId !== undefined && String(tenantId || DEFAULT_TENANT_ID) === DEFAULT_TENANT_ID ? "user" : "firm_admin";
   return "user";
 }
 
@@ -5849,7 +5852,7 @@ function authUserForSession(user) {
     username: String(user?.username || ""),
     mustChangePassword: Boolean(user?.mustChangePassword),
     tenantId: String(user?.tenantId || user?.tenant_id || DEFAULT_TENANT_ID),
-    role: normalizeUserRole(user?.role, user?.username),
+    role: normalizeUserRole(user?.role, user?.username, user?.tenantId || user?.tenant_id || DEFAULT_TENANT_ID),
     displayName: String(user?.displayName || user?.username || ""),
   };
 }
@@ -5942,6 +5945,10 @@ function canAccessOwner(req, ownerUsername) {
   if (session.role === "admin") return true;
   if (!ownerUsername) return false;
   if (ownerUsername === session.username) return true;
+  // Without a firm (the default tenant) nobody shares records: the people there come from
+  // different companies (prospects testing the app, reviewers), and treating them as one firm
+  // let each see the others' clients. A team that shares clients needs a firm of its own.
+  if (String(session.tenantId || DEFAULT_TENANT_ID) === DEFAULT_TENANT_ID) return false;
   const ownerTenant = userTenantId(ownerUsername);
   return Boolean(ownerTenant) && ownerTenant === session.tenantId;
 }
@@ -10381,9 +10388,37 @@ function findLearningCorrection(learning, id) {
   return null;
 }
 
+// Feedback holds the AI's text about a client and the preparer's correction. In a firm the
+// firm shares it. Without a firm (the default tenant) each user sees, and feeds their reviews
+// with, only their own feedback or feedback on a client they own; older entries with no author
+// and no client stay with the app's owners.
+function feedbackVisibilityFilter(user = requestScope.getStore()?.user) {
+  if (user?.role === "admin") return () => true;
+  if (!user?.username) return () => false;
+  if (String(user.tenantId || DEFAULT_TENANT_ID) !== DEFAULT_TENANT_ID) return () => true;
+  let clients = null;
+  return (entry) => {
+    if (entry?.createdBy) return entry.createdBy === user.username;
+    if (!entry?.clientId) return false;
+    clients = clients || readDb().clients || {};
+    return clientOwner(clients[entry.clientId]) === user.username;
+  };
+}
+
+function visibleFeedbackStore(user) {
+  const feedback = readFeedbackStore();
+  return { ...feedback, entries: feedback.entries.filter(feedbackVisibilityFilter(user)) };
+}
+
+// Without a firm, a user's general correction (no client) never becomes a rule for everyone
+// else's reviews: the default tenant's global rules are the app owners'.
+function canPromoteGlobalFeedback(user = requestScope.getStore()?.user) {
+  return user?.role === "admin" || (Boolean(user?.username) && String(user.tenantId || DEFAULT_TENANT_ID) !== DEFAULT_TENANT_ID);
+}
+
 function handleFeedbackApi(req, res, requestUrl) {
   const parts = requestUrl.pathname.split("/").filter(Boolean);
-  let feedback = readFeedbackStore();
+  let feedback = visibleFeedbackStore(req.user);
   if (req.method === "GET" && requestUrl.pathname === "/api/feedback/stats") {
     const stats = { totalEntries: feedback.entries.length, byType: {}, byRating: {}, byTab: {} };
     feedback.entries.forEach((entry) => {
@@ -10432,18 +10467,23 @@ function handleFeedbackApi(req, res, requestUrl) {
         preparerCorrection: String(payload.preparerCorrection || payload.correction || ""),
         learnFromThis: Boolean(payload.learnFromThis),
         addedToLearning: false,
+        createdBy: String(req.user?.username || ""),
         addedAt: new Date().toISOString(),
       };
+      // A client the user cannot open is not theirs to attach feedback (or learning) to.
+      if (entry.clientId && !canAccessOwner(req, clientOwner(readDb().clients?.[entry.clientId]))) entry.clientId = null;
       feedback.entries.push(entry);
       writeFeedbackStore(feedback);
       if (entry.learnFromThis && entry.preparerCorrection) promoteFeedbackToLearning(entry.id);
-      sendJson(res, 200, { entry, feedback: readFeedbackStore() });
+      sendJson(res, 200, { entry, feedback: visibleFeedbackStore(req.user) });
     }).catch((error) => sendJson(res, 400, { error: error.message || "Could not submit feedback." }));
     return;
   }
   if (req.method === "POST" && parts.length === 4 && parts[3] === "learn") {
+    if (!feedback.entries.some((item) => item.id === parts[2])) { sendJson(res, 404, { error: "Feedback not found." }); return; }
     promoteFeedbackToLearning(parts[2]);
-    sendJson(res, 200, { ok: true, learning: readLearning(), feedback: readFeedbackStore() });
+    // The learning store is the firm admin's to read (/api/learning), not every user's.
+    sendJson(res, 200, { ok: true, ...(req.user?.role === "admin" || req.user?.role === "firm_admin" ? { learning: readLearning() } : {}), feedback: visibleFeedbackStore(req.user) });
     return;
   }
   sendJson(res, 404, { error: "Feedback route not found." });
@@ -10453,6 +10493,7 @@ function promoteFeedbackToLearning(feedbackId) {
   const feedback = readFeedbackStore();
   const entry = feedback.entries.find((item) => item.id === feedbackId);
   if (!entry || entry.addedToLearning || !entry.preparerCorrection) return null;
+  if (!entry.clientId && !canPromoteGlobalFeedback()) return null;
   const learning = readLearning();
   const correction = {
     id: crypto.randomUUID(),
@@ -14711,6 +14752,7 @@ const NOTICE_FILES_DIR = path.join(DATA_DIR, "notice-files");
 const NOTICE_FILE_MAX_BYTES = 20 * 1024 * 1024;
 const APP_PUBLIC_ORIGIN = String(process.env.APP_PUBLIC_URL || CANONICAL_ORIGINS[0]?.origin || "").trim().replace(/\/$/, "");
 let noticeReminderRunning = false;
+let noticeReminderQueue = null; // runs asked for while one was sending: { all, targets: [{ tenantId, noticeId }] }
 let noticeMailOffLogged = false;
 
 function noticeStoreShape(store) {
@@ -15224,7 +15266,14 @@ function draftDueFollowUps({ tenantId: onlyTenant = "", noticeId = "" } = {}) {
 }
 
 async function runNoticeReminders({ tenantId: onlyTenant = "", noticeId = "" } = {}) {
-  if (noticeReminderRunning) return { sent: 0, busy: true };
+  // A run already sending: this one waits its turn instead of being dropped. Three notices
+  // saved one after the other used to get only the first reminder, the others an hour later.
+  if (noticeReminderRunning) {
+    noticeReminderQueue = noticeReminderQueue || { all: false, targets: [] };
+    if (noticeId) noticeReminderQueue.targets.push({ tenantId: onlyTenant, noticeId });
+    else noticeReminderQueue.all = true;
+    return { sent: 0, queued: true };
+  }
   noticeReminderRunning = true;
   try {
     const drafted = draftDueFollowUps({ tenantId: onlyTenant, noticeId });
@@ -15273,6 +15322,14 @@ async function runNoticeReminders({ tenantId: onlyTenant = "", noticeId = "" } =
     return { sent };
   } finally {
     noticeReminderRunning = false;
+    const queued = noticeReminderQueue;
+    noticeReminderQueue = null;
+    if (queued) {
+      setImmediate(async () => {
+        const runs = queued.all ? [{}] : queued.targets;
+        for (const run of runs) await runNoticeReminders(run).catch((error) => console.warn("[Notices] Queued reminder run failed:", error.message));
+      });
+    }
   }
 }
 
@@ -17218,7 +17275,7 @@ function roleDefinition(role) {
 }
 
 function getReviewFeedbackForPayload(payload = {}) {
-  const feedback = readFeedbackStore();
+  const feedback = visibleFeedbackStore();
   const clientId = resolveClientIdFromPayload(payload);
   const returnType = normalizeReturnType(resolveReturnTypeFromPayload(payload));
   const entries = (feedback.entries || []).filter((entry) => {
