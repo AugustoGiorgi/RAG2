@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check app.js && node --check microsoft.js && node --check lib/microsoft-auth.js && node --check lib/microsoft-graph.js",
+    "check": "node --check server.js && node --check app.js && node --check microsoft.js && node --check notice-tracker-ui.js && node --check lib/microsoft-auth.js && node --check lib/microsoft-graph.js && node --check lib/notice-tracker.js",
     "test": "node --test \"test/**/*.test.js\"",
     "generate-password-hash": "node scripts/generate-password-hash.js",
     "db:setup": "node scripts/setup-supabase.js",

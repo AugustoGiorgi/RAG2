@@ -41,7 +41,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=20261127-session-bar" />
+    <link rel="stylesheet" href="styles.css?v=20261130-follow-ups" />
     <style>
       .step-list {
         display: grid !important;
@@ -1822,7 +1822,12 @@
           </section>
         </aside>
 
-        <section class="workbench">
+        <div class="notice-view-switch" role="tablist" aria-label="Notices views">
+          <button id="noticeViewAnalyze" class="notice-view-button active" type="button" role="tab" aria-selected="true">Analyze notice</button>
+          <button id="noticeViewTracker" class="notice-view-button" type="button" role="tab" aria-selected="false">Notice Tracker <span id="noticeTrackerBadge" class="notice-tracker-badge" hidden></span></button>
+        </div>
+
+        <section class="workbench notice-analyze-view">
           <section class="panel">
             <div class="panel-heading">
               <div>
@@ -1873,6 +1878,18 @@
                 <span>State (if state notice)</span>
                 <select id="noticeState"></select>
               </label>
+              <label class="field">
+                <span>Client (the notice is saved to the Notice Tracker)</span>
+                <select id="noticeClient"><option value="">Use the name on the notice</option></select>
+              </label>
+              <label class="field">
+                <span>Assign to</span>
+                <select id="noticeAssignee"><option value="">Unassigned</option></select>
+              </label>
+              <label id="noticeAssigneeEmailField" class="field full" hidden>
+                <span>Email to assign the notice to</span>
+                <input id="noticeAssigneeEmail" type="email" placeholder="name@firm.com" autocomplete="off" />
+              </label>
             </div>
             <ul id="noticePriorList" class="file-list"><li class="empty-state">No prior-year return uploaded.</li></ul>
           </section>
@@ -1887,7 +1904,7 @@
           </section>
         </section>
 
-        <section class="results-panel">
+        <section class="results-panel notice-analyze-view">
           <div class="panel-heading feed-heading">
             <div>
               <p class="eyebrow">Section 4</p>
@@ -1901,6 +1918,68 @@
               <h3>Waiting for notice</h3>
               <p>Upload a notice document and click Analyze Notice.</p>
             </article>
+          </div>
+        </section>
+
+        <section id="noticeTrackerView" class="panel notice-tracker-view" hidden>
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Notice Tracker</p>
+              <h2>Notices by client</h2>
+              <p id="noticeTrackerSummary">Every analyzed notice is saved here with its due date.</p>
+            </div>
+            <div class="notice-tracker-actions">
+              <button id="noticeTrackerExport" class="ghost-button small-button" type="button">Download Excel</button>
+              <button id="noticeTrackerSettingsButton" class="ghost-button small-button" type="button">Reminder settings</button>
+            </div>
+          </div>
+          <div id="noticeTrackerMailOff" class="notice-tracker-note" hidden>Reminder emails are off: the app's email sender is not configured on the server yet. Due dates and alerts still show here.</div>
+          <form id="noticeTrackerSettings" class="notice-tracker-settings" hidden>
+            <h3>Reminder emails</h3>
+            <p>Sent to the person assigned to each notice and to the firm administrators, one at a time as the due date gets closer.</p>
+            <div class="form-grid">
+              <label class="field"><span>Days before the due date</span><input id="noticeSettingsDays" type="text" placeholder="15, 7, 3, 1" /></label>
+              <label class="field"><span>Once overdue, repeat every (days, 0 = once)</span><input id="noticeSettingsOverdue" type="number" min="0" max="30" /></label>
+              <label class="field checkbox-field"><input id="noticeSettingsAssignee" type="checkbox" /> <span>Email the person assigned</span></label>
+              <label class="field checkbox-field"><input id="noticeSettingsAdmins" type="checkbox" /> <span>Email the firm administrators</span></label>
+            </div>
+            <h3>Client follow-ups</h3>
+            <p>While a notice waits on the client, a follow-up email is drafted for review, more often as the due date gets closer. Nothing is sent to the client until someone reviews it and clicks Send.</p>
+            <label class="field checkbox-field"><input id="noticeSettingsFollowUps" type="checkbox" /> <span>Draft follow-ups automatically</span></label>
+            <div class="notice-followup-tiers">
+              <span>More than</span><input id="noticeSettingsFarDays" type="number" min="2" max="180" aria-label="Far threshold in days" /><span>days left: every</span><input id="noticeSettingsEveryFar" type="number" min="1" max="60" aria-label="Days between follow-ups when far" /><span>days</span>
+              <span>Between the two:</span><span></span><span>every</span><input id="noticeSettingsEveryMid" type="number" min="1" max="60" aria-label="Days between follow-ups in between" /><span>days</span>
+              <span>Up to</span><input id="noticeSettingsNearDays" type="number" min="1" max="179" aria-label="Near threshold in days" /><span>days left or overdue: every</span><input id="noticeSettingsEveryNear" type="number" min="1" max="60" aria-label="Days between follow-ups when near" /><span>days</span>
+            </div>
+            <div class="notice-tracker-actions">
+              <button class="primary-button small-button" type="submit">Save settings</button>
+              <button id="noticeSettingsCancel" class="ghost-button small-button" type="button">Close</button>
+            </div>
+          </form>
+          <div class="notice-tracker-filters">
+            <input id="noticeTrackerSearch" type="search" placeholder="Search client or notice" aria-label="Search client or notice" />
+            <select id="noticeTrackerStatusFilter" aria-label="Status">
+              <option value="active">Open and waiting on client</option>
+              <option value="open">Open</option>
+              <option value="waiting_client">Waiting on client</option>
+              <option value="response_sent">Response sent</option>
+              <option value="resolved">Resolved</option>
+              <option value="all">All notices</option>
+            </select>
+            <select id="noticeTrackerDueFilter" aria-label="Due date">
+              <option value="any">Any due date</option>
+              <option value="overdue">Overdue</option>
+              <option value="7">Due within 7 days</option>
+              <option value="15">Due within 15 days</option>
+              <option value="30">Due within 30 days</option>
+              <option value="none">No due date</option>
+            </select>
+          </div>
+          <div class="notice-tracker-table-wrap">
+            <table class="notice-tracker-table">
+              <thead><tr><th>Client</th><th>Notice</th><th>Due</th><th>Status</th><th>Assigned to</th><th></th></tr></thead>
+              <tbody id="noticeTrackerRows"><tr><td colspan="6" class="notice-tracker-empty">Loading notices...</td></tr></tbody>
+            </table>
           </div>
         </section>
       </section>
@@ -2304,7 +2383,8 @@
     </main>
 
     <link rel="stylesheet" href="microsoft.css?v=1" />
-    <script src="app.js?v=20261127-session-bar"></script>
+    <script src="app.js?v=20261127-notice-tracker"></script>
     <script src="microsoft.js?v=2"></script>
+    <script src="notice-tracker-ui.js?v=2"></script>
   </body>
 </html>

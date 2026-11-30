@@ -5556,6 +5556,16 @@ async function runNoticeAnalysis() {
     if (!response.ok) throw new Error(responsePayload.error || `Backend returned ${response.status}`);
     lastNoticeAnalysis = responsePayload.notice || responsePayload;
     renderNoticeResult(lastNoticeAnalysis);
+    // Every analyzed notice is saved to the Notice Tracker (notice-tracker-ui.js), by client,
+    // with its due date. A failure here never loses the analysis on screen.
+    if (window.NoticeTracker) {
+      try {
+        const saved = await window.NoticeTracker.saveAnalysis(lastNoticeAnalysis, payload.noticeFile);
+        els.noticeResults.insertAdjacentHTML("afterbegin", window.NoticeTracker.savedBanner(saved));
+      } catch (error) {
+        showToast(`The analysis is ready, but it was not saved to the Notice Tracker: ${error.message}`, "warning");
+      }
+    }
     refreshDeliverableStatus();
     await autosaveSession({ noticeResult: lastNoticeAnalysis });
   } catch (error) {

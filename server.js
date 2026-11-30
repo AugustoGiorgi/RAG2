@@ -47,6 +47,7 @@ const { stripCostData } = require("./lib/cost-privacy");
 const { SECTIONS, firmKey, sectionsForRoute, normalizeSections, allowedSections, setFirmSections } = require("./lib/firm-access");
 const { selectPages, removalNotice, sizes, collapseLeaders, dedupePages, duplicateNotice, dropPrintedPages, printedPagesNotice, returnStates, omittedFiles, omissionNote } = require("./lib/package-trim");
 const { collectImages, unreadFilesOf, unreadNote, imageDocumentNames } = require("./lib/review-attachments");
+const noticeTracker = require("./lib/notice-tracker");
 const { prepareReviewForDelivery, maskText: maskSensitiveText, knownSsnsOf } = require("./lib/report-delivery");
 const { fitToCeiling, primaryRates, fallbackExposure } = require("./lib/cost-ceiling");
 const { verifyAbsenceClaims, verifyIdentityAbsenceRows, verifyConditionalFormClaims, calibrateSmallDollarSeverity, verifyAttachmentClaims, verifyWorkpaperClaims, verifyDepreciationClaims, verifyContinuityClaims, verifySupportCoverage, foldFindingsRepeatedBy, checkUnusedReconcilingLines, nameAutomatedReferences, settleChecklistAnswers } = require("./lib/review-guards");
@@ -1057,6 +1058,7 @@ const server = http.createServer((req, res) => requestScope.run(req, async () =>
     if (req.method === "POST" && req.url === "/api/presentations/generate") { await handlePresentationsGenerate(req, res); return; }
     if (req.method === "POST" && req.url === "/api/calculations/run") { await handleCalculationsRun(req, res); return; }
     if (req.method === "POST" && req.url === "/api/notices") { await handleNotices(req, res); return; }
+    if (requestUrl.pathname === "/api/notices/tracker" || requestUrl.pathname.startsWith("/api/notices/tracker/")) { await handleNoticeTrackerApi(req, res, requestUrl); return; }
     if (req.method === "POST" && req.url === "/api/diagnostics") { await handleDiagnostics(req, res); return; }
     if (req.method === "POST" && req.url === "/api/organizer") { await handleOrganizer(req, res); return; }
     if (req.method === "POST" && req.url === "/api/deliverable") { await handleDeliverable(req, res); return; }
@@ -1213,6 +1215,14 @@ async function startServer() {
 setInterval(() => {
   try { checkDeadlineNotifications(); } catch (error) { console.warn("[Deadlines] Notification check failed:", error.message); }
 }, 6 * 60 * 60 * 1000);
+
+// Notice Tracker reminders: two minutes after boot, then every hour. Each run sends at most one
+// reminder per notice and remembers it, so the hourly pace never repeats a mail.
+if (String(process.env.NOTICE_REMINDERS || "on").trim().toLowerCase() !== "off") {
+  const firstRunMs = Math.max(500, Number(process.env.NOTICE_REMINDERS_DELAY_MS) || 2 * 60 * 1000);
+  setTimeout(() => { runNoticeReminders().catch((error) => console.warn("[Notices] Reminder run failed:", error.message)); }, firstRunMs).unref();
+  setInterval(() => { runNoticeReminders().catch((error) => console.warn("[Notices] Reminder run failed:", error.message)); }, 60 * 60 * 1000).unref();
+}
 
 setInterval(() => {
   try { enforceClientFileRetention(); } catch (error) { console.warn("[Retention] Cleanup failed:", error.message); }
@@ -5147,6 +5157,19 @@ function passwordResetDeliveryConfigured() {
 async function sendPasswordResetMail(to, link) {
   const subject = "RAG Tax AI password reset";
   const bodyText = `A password reset was requested for your RAG Tax AI account.\n\nOpen this link to choose a new password:\n${link}\n\nThis link expires in 15 minutes and works only once. If you did not request it, ignore this message.`;
+  await sendSystemMail({ to, subject, bodyText });
+}
+
+/** Whether the app can send its own mail (password resets, notice reminders). */
+function systemMailConfigured() {
+  return passwordResetDeliveryConfigured();
+}
+
+/**
+ * A mail from the app itself, through the transport configured for password resets: SMTP, or
+ * the firm Gmail account set as the recovery sender. One recipient per call.
+ */
+async function sendSystemMail({ to, subject, bodyText }) {
   if (PASSWORD_RESET_TRANSPORT === "smtp") {
     await sendSmtpMail({ from: smtpFromAddress(), to, subject, bodyText });
     return;
@@ -14677,6 +14700,535 @@ async function handleNotices(req, res) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Notice Tracker: the firm's register of notices by client. The rules (due dates, reminders,
+// recipients, the Excel rows) live in lib/notice-tracker.js; this is storage, routes and mail.
+// One list per firm in data/notice_tracker.json; each notice file is kept encrypted in
+// data/notice-files/<id>.json, and copied to the firm's Drive/OneDrive folder when it has one.
+// ---------------------------------------------------------------------------
+const NOTICE_TRACKER_PATH = path.join(DATA_DIR, "notice_tracker.json");
+const NOTICE_FILES_DIR = path.join(DATA_DIR, "notice-files");
+const NOTICE_FILE_MAX_BYTES = 20 * 1024 * 1024;
+const APP_PUBLIC_ORIGIN = String(process.env.APP_PUBLIC_URL || CANONICAL_ORIGINS[0]?.origin || "").trim().replace(/\/$/, "");
+let noticeReminderRunning = false;
+let noticeMailOffLogged = false;
+
+function noticeStoreShape(store) {
+  return {
+    notices: Array.isArray(store?.notices) ? store.notices : [],
+    settings: store?.settings && typeof store.settings === "object" ? store.settings : {},
+  };
+}
+
+/** The requesting user's firm list (tenant-scoped through the request). */
+function readNoticeStore() {
+  return noticeStoreShape(readTenantJson(NOTICE_TRACKER_PATH, { notices: [], settings: {} }));
+}
+
+function writeNoticeStore(store) {
+  writeTenantJson(NOTICE_TRACKER_PATH, noticeStoreShape(store));
+}
+
+/** Every firm's list, for the reminder run (no request, so no tenant scope). */
+function noticeStoresByTenant() {
+  const { tenants = {}, ...legacy } = readJsonFile(NOTICE_TRACKER_PATH, {}) || {};
+  return [[DEFAULT_TENANT_ID, noticeStoreShape(legacy)], ...Object.entries(tenants).map(([id, store]) => [id, noticeStoreShape(store)])];
+}
+
+/** Re-reads one firm's list, lets `update` change it and writes it back. */
+function updateNoticeStoreOfTenant(tenantId, update) {
+  const all = readJsonFile(NOTICE_TRACKER_PATH, {}) || {};
+  if (tenantId === DEFAULT_TENANT_ID) {
+    const { tenants, ...legacy } = all;
+    const store = noticeStoreShape(legacy);
+    update(store);
+    writeJsonFile(NOTICE_TRACKER_PATH, { ...legacy, ...store, ...(tenants ? { tenants } : {}) });
+    return;
+  }
+  const tenants = { ...(all.tenants || {}) };
+  const store = noticeStoreShape(tenants[tenantId]);
+  update(store);
+  tenants[tenantId] = store;
+  writeJsonFile(NOTICE_TRACKER_PATH, { ...all, tenants });
+}
+
+function noticeFilePath(id) {
+  return path.join(NOTICE_FILES_DIR, `${String(id).replace(/[^a-zA-Z0-9-]/g, "")}.json`);
+}
+
+function publicNotice(notice, today, settings = noticeTracker.normalizeSettings({})) {
+  const due = noticeTracker.parseDate(notice.dueDate);
+  const next = noticeTracker.nextFollowUp(notice, settings, today);
+  return {
+    ...notice,
+    daysLeft: due ? noticeTracker.daysBetween(today, due) : null,
+    nextFollowUp: next ? { date: next.date, interval: next.interval, pendingDraft: next.pendingDraft } : null,
+  };
+}
+
+/** The name that signs a follow-up: the user assigned, else whoever saved the notice. */
+function noticeSignerName(notice) {
+  const users = getAuthUsers();
+  const username = notice.assignee?.type === "user" ? notice.assignee.username : notice.createdBy;
+  const user = users.find((candidate) => candidate.username === username);
+  return user?.displayName || notice.assignee?.name || "";
+}
+
+/** A follow-up draft for a notice, ready to store. */
+function newFollowUpDraft(notice, plan, auto) {
+  const text = noticeTracker.followUpDraft(notice, plan, { name: noticeSignerName(notice) });
+  return {
+    id: crypto.randomUUID(), number: plan.number, status: "draft", auto: Boolean(auto),
+    to: notice.waitingClient?.email || "", subject: text.subject, body: text.body,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Sends a reviewed follow-up from the user's own connected account (Gmail or Outlook), through
+ * the same APIs the Deliverable uses. Throws with a message for the screen.
+ */
+async function sendFollowUpFromAccount(username, provider, followUp) {
+  const mail = { to: followUp.to, subject: followUp.subject, bodyText: followUp.body, bodyHtml: plainTextToHtml(followUp.body) };
+  if (provider === "outlook") {
+    if (!microsoftAuth.status(username).mailAuthorized) throw Object.assign(new Error("Connect Outlook first."), { statusCode: 401, code: "MICROSOFT_PERMISSION_REQUIRED", purpose: "mail", expose: true });
+    await microsoftGraph.sendMail(username, mail);
+    return;
+  }
+  if (!GMAIL_SEND_ENABLED || !GOOGLE_OAUTH_SCOPE.includes(GOOGLE_GMAIL_SEND_SCOPE)) throw Object.assign(new Error("Gmail sending is not enabled on this server."), { statusCode: 403, expose: true });
+  if (!(await gmailAuthorizationStatus(username)).authorized) throw Object.assign(new Error("Connect Gmail first."), { statusCode: 401, code: "GMAIL_PERMISSION_REQUIRED", expose: true });
+  const raw = Buffer.from(buildMimeEmail({ ...mail, attachments: [] })).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const response = await googleApiFetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw }),
+  }, username);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(data.error?.message || "Gmail could not send the email."), { statusCode: response.status, expose: true });
+  }
+}
+
+function noticeTenantOf(req) {
+  return String(req.user?.tenantId || DEFAULT_TENANT_ID);
+}
+
+function canEditNoticeSettings(req) {
+  return req.user?.role === "admin" || req.user?.role === "firm_admin";
+}
+
+/** A notice is assigned to a user of the same firm or to any email address. */
+function resolveNoticeAssignee(input, tenantId) {
+  const value = input && typeof input === "object" ? input : {};
+  if (value.type === "user" && value.username) {
+    const user = getAuthUsers().find((candidate) => candidate.username === String(value.username) && String(candidate.tenantId || DEFAULT_TENANT_ID) === tenantId);
+    if (!user) throw Object.assign(new Error("That user is not part of your firm."), { statusCode: 400, expose: true });
+    return { type: "user", username: user.username, name: user.displayName || user.username, email: user.email || "" };
+  }
+  if (value.type === "email") {
+    const email = String(value.email || "").trim().toLowerCase();
+    if (!noticeTracker.validEmail(email)) throw Object.assign(new Error("Enter a valid email to assign the notice to."), { statusCode: 400, expose: true });
+    return { type: "email", email, name: String(value.name || "").trim().slice(0, 120) || email };
+  }
+  return { type: "none" };
+}
+
+const cleanNoticeText = (value, max = 4000) => String(value ?? "").replace(/\u0000/g, "").trim().slice(0, max);
+const cleanNoticeList = (value) => (Array.isArray(value) ? value : []).map((item) => cleanNoticeText(item, 600)).filter(Boolean).slice(0, 30);
+
+/** Copies the notice file to the firm's Drive or OneDrive folder, when the firm set one up. */
+async function copyNoticeToFirmStorage(tenantId, notice, buffer) {
+  const config = firmDriveFor(tenantId);
+  if (!config?.folderId) return null;
+  const owner = getAuthUsers().find((user) => user.username === config.ownerUsername);
+  if (!owner || String(owner.tenantId || DEFAULT_TENANT_ID) !== tenantId) return { error: "The firm's storage owner is no longer active in this firm." };
+  const safe = (value) => String(value || "").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+  const ext = String(notice.file?.name || "").match(/\.[a-z0-9]{2,5}$/i)?.[0] || ".pdf";
+  const fileName = `Notice - ${safe(notice.clientName) || "Unassigned client"} - ${safe(notice.noticeType) || "Notice"} - ${notice.noticeDate || notice.createdAt.slice(0, 10)}${ext}`;
+  try {
+    const file = await uploadFileToDrive(config.ownerUsername, config.folderId, fileName, buffer, notice.file?.type || "application/pdf", config.provider);
+    return { provider: config.provider || "google", url: file.url || "", fileName: file.name || fileName, at: new Date().toISOString() };
+  } catch (error) {
+    return { error: error.statusCode === 401 ? "The firm's cloud storage connection expired." : (error.message || "Upload failed.") };
+  }
+}
+
+async function handleNoticeTrackerApi(req, res, requestUrl) {
+  const parts = requestUrl.pathname.split("/").filter(Boolean); // api, notices, tracker, [id|...], [file]
+  const tenantId = noticeTenantOf(req);
+  const today = noticeTracker.todayIso();
+  const origin = APP_PUBLIC_ORIGIN || `http://${req.headers.host || "localhost"}`;
+  try {
+    if (req.method === "GET" && parts.length === 3) {
+      const store = readNoticeStore();
+      sendJson(res, 200, {
+        notices: store.notices.map((notice) => publicNotice(notice, today, noticeTracker.normalizeSettings(store.settings))),
+        settings: noticeTracker.normalizeSettings(store.settings),
+        canEditSettings: canEditNoticeSettings(req),
+        remindersReady: systemMailConfigured(),
+        today,
+      });
+      return;
+    }
+    if (req.method === "GET" && parts[3] === "assignees" && parts.length === 4) {
+      const users = getAuthUsers()
+        .filter((user) => String(user.tenantId || DEFAULT_TENANT_ID) === tenantId)
+        .map((user) => ({ username: user.username, name: user.displayName || user.username, email: user.email || "", role: user.role }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      sendJson(res, 200, { users });
+      return;
+    }
+    if (req.method === "GET" && parts[3] === "export.xlsx" && parts.length === 4) {
+      const ExcelJS = require("exceljs");
+      const rows = noticeTracker.exportRows(readNoticeStore().notices, today, origin);
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet("Notices");
+      sheet.columns = [
+        { header: "Client", key: "client", width: 28 }, { header: "Notice", key: "notice", width: 18 },
+        { header: "Authority", key: "authority", width: 16 }, { header: "Tax year", key: "taxYear", width: 9 },
+        { header: "Amount", key: "amount", width: 14 }, { header: "Notice date", key: "noticeDate", width: 12 },
+        { header: "Due date", key: "dueDate", width: 12 }, { header: "Days left", key: "daysLeft", width: 10 },
+        { header: "Due date from", key: "dueDateSource", width: 13 }, { header: "Status", key: "status", width: 15 },
+        { header: "Assigned to", key: "assignedTo", width: 24 }, { header: "Overdue on arrival", key: "overdueOnArrival", width: 10 },
+        { header: "Urgent", key: "urgent", width: 8 }, { header: "Summary", key: "summary", width: 60 },
+        { header: "Notice file", key: "fileLink", width: 14 }, { header: "Cloud copy", key: "cloudLink", width: 14 },
+      ];
+      for (const row of rows) {
+        sheet.addRow({
+          ...row,
+          fileLink: row.fileLink ? { text: "Open notice", hyperlink: row.fileLink } : "",
+          cloudLink: row.cloudLink ? { text: "Open copy", hyperlink: row.cloudLink } : "",
+        });
+      }
+      sheet.getRow(1).font = { bold: true };
+      sheet.views = [{ state: "frozen", ySplit: 1 }];
+      sheet.autoFilter = { from: "A1", to: "P1" };
+      const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+      res.writeHead(200, {
+        "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "content-disposition": `attachment; filename="Notice Tracker ${today}.xlsx"`,
+        "content-length": buffer.length,
+        "cache-control": "no-store",
+      });
+      res.end(buffer);
+      return;
+    }
+    if (req.method === "PUT" && parts[3] === "settings" && parts.length === 4) {
+      if (!canEditNoticeSettings(req)) { sendJson(res, 403, { error: "Only a firm administrator can change the reminder settings." }); return; }
+      const payload = await readJsonBody(req);
+      const store = readNoticeStore();
+      store.settings = noticeTracker.normalizeSettings(payload);
+      writeNoticeStore(store);
+      appendAuditLog(req, "notice_tracker.settings_updated", { tenantId });
+      sendJson(res, 200, { settings: store.settings });
+      return;
+    }
+    if (req.method === "POST" && parts.length === 3) {
+      const payload = await readJsonBody(req);
+      const analysis = payload.analysis && typeof payload.analysis === "object" ? payload.analysis : {};
+      let clientId = cleanNoticeText(payload.clientId, 80);
+      let clientName = cleanNoticeText(payload.clientName, 200);
+      if (clientId) {
+        const client = readDb().clients[clientId];
+        if (!client || !canAccessOwner(req, clientOwner(client))) { sendJson(res, 404, { error: "Client not found." }); return; }
+        clientName = client.name || clientName;
+      } else {
+        clientId = "";
+        clientName = clientName || cleanNoticeText(analysis.taxpayerName, 200);
+      }
+      const assignee = resolveNoticeAssignee(payload.assignee, tenantId);
+      const noticeType = cleanNoticeText(analysis.noticeType, 160);
+      const noticeDate = noticeTracker.parseDate(analysis.noticeDate);
+      const due = noticeTracker.computeDueDate({ noticeType, noticeDate, printedDueDate: analysis.responseDueDate || analysis.responseDeadline });
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      let file = null;
+      let buffer = null;
+      const fileInput = payload.file && typeof payload.file === "object" ? payload.file : null;
+      if (fileInput?.content) {
+        buffer = Buffer.from(String(fileInput.content), "base64");
+        if (buffer.length > NOTICE_FILE_MAX_BYTES) { sendJson(res, 413, { error: "The notice file is larger than 20 MB." }); return; }
+        const name = cleanNoticeText(fileInput.name, 200) || "notice.pdf";
+        const type = cleanNoticeText(fileInput.type, 100) || "application/pdf";
+        writeJsonFile(noticeFilePath(id), encryptSecretObject({ name, type, content: buffer.toString("base64") }));
+        file = { name, type, size: buffer.length, stored: true };
+      }
+      const record = {
+        id, tenantId, clientId, clientName,
+        taxpayerName: cleanNoticeText(analysis.taxpayerName, 200),
+        noticeType, issuingAuthority: cleanNoticeText(analysis.issuingAuthority, 160),
+        taxYear: cleanNoticeText(analysis.taxYearAtIssue, 20), amount: cleanNoticeText(analysis.amountAtIssue, 80),
+        noticeDate, dueDate: due.dueDate, dueDateSource: due.source, dueDateBasis: due.basis, dueDateCheck: due.check,
+        responseDeadlineText: cleanNoticeText(analysis.responseDeadline, 200),
+        overdueOnArrival: Boolean(due.dueDate && noticeTracker.daysBetween(today, due.dueDate) < 0),
+        urgent: noticeTracker.isUrgentNotice(noticeType, analysis.urgencyLevel),
+        urgencyLevel: cleanNoticeText(analysis.urgencyLevel, 20),
+        status: "open", assignee,
+        summary: cleanNoticeText(analysis.summary, 2000), analysis: cleanNoticeText(analysis.analysis, 6000),
+        immediateActions: cleanNoticeList(analysis.immediateActions), enclosures: cleanNoticeList(analysis.enclosures),
+        responseLetter: cleanNoticeText(analysis.responseLetter, 20000), internalNotes: cleanNoticeText(analysis.internalNotes, 4000),
+        file, cloudCopy: null, reminders: {},
+        history: [{ at: createdAt, by: req.user?.username || "", action: "created" }],
+        createdAt, createdBy: req.user?.username || "", updatedAt: createdAt,
+      };
+      if (buffer) {
+        const copy = await copyNoticeToFirmStorage(tenantId, record, buffer);
+        if (copy?.error) record.cloudCopyError = copy.error;
+        else if (copy) record.cloudCopy = copy;
+      }
+      const store = readNoticeStore();
+      store.notices.unshift(record);
+      writeNoticeStore(store);
+      appendAuditLog(req, "notice_tracker.created", { tenantId, noticeId: id, clientId });
+      // A notice that arrives late or close to its date gets its reminder now, not in an hour.
+      runNoticeReminders({ tenantId, noticeId: id }).catch((error) => console.warn("[Notices] Immediate reminder failed:", error.message));
+      sendJson(res, 200, { notice: publicNotice(record, today, noticeTracker.normalizeSettings(store.settings)), remindersReady: systemMailConfigured() });
+      return;
+    }
+    const id = parts[3];
+    if (!id) { sendJson(res, 404, { error: "Notice tracker route not found." }); return; }
+    const store = readNoticeStore();
+    const index = store.notices.findIndex((notice) => notice.id === id);
+    if (index === -1) { sendJson(res, 404, { error: "Notice not found." }); return; }
+    const current = store.notices[index];
+    if (req.method === "GET" && parts[4] === "file" && parts.length === 5) {
+      if (!current.file?.stored) { sendJson(res, 404, { error: "This notice has no file." }); return; }
+      const stored = decryptSecretObject(readJsonFile(noticeFilePath(id), null));
+      if (!stored?.content) { sendJson(res, 404, { error: "The notice file could not be found." }); return; }
+      const buffer = Buffer.from(stored.content, "base64");
+      const name = String(stored.name || "notice.pdf");
+      res.writeHead(200, {
+        "content-type": stored.type || "application/octet-stream",
+        "content-disposition": `inline; filename="${name.replace(/[^\x20-\x7e]|"/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        "content-length": buffer.length,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(buffer);
+      return;
+    }
+    if (req.method === "PATCH" && parts.length === 4) {
+      const payload = await readJsonBody(req);
+      const next = { ...current };
+      const changes = [];
+      if (payload.status !== undefined) {
+        if (!noticeTracker.STATUSES.includes(payload.status)) { sendJson(res, 400, { error: "Unknown status." }); return; }
+        if (payload.status !== current.status) { next.status = payload.status; changes.push(`status: ${payload.status}`); }
+      }
+      if (payload.assignee !== undefined) { next.assignee = resolveNoticeAssignee(payload.assignee, tenantId); changes.push("assignee"); }
+      if (payload.dueDate !== undefined) {
+        const dueDate = noticeTracker.parseDate(payload.dueDate);
+        if (payload.dueDate && !dueDate) { sendJson(res, 400, { error: "Enter the due date as MM/DD/YYYY." }); return; }
+        if (dueDate !== current.dueDate) {
+          Object.assign(next, { dueDate, dueDateSource: dueDate ? "manual" : "missing", dueDateBasis: dueDate ? `Set by ${req.user?.displayName || req.user?.username || "a user"}` : "", dueDateCheck: "", reminders: {} });
+          changes.push(`due date: ${dueDate || "cleared"}`);
+        }
+      }
+      if (payload.clientId !== undefined) {
+        const clientId = cleanNoticeText(payload.clientId, 80);
+        const client = clientId ? readDb().clients[clientId] : null;
+        if (clientId && (!client || !canAccessOwner(req, clientOwner(client)))) { sendJson(res, 404, { error: "Client not found." }); return; }
+        next.clientId = clientId;
+        next.clientName = client?.name || cleanNoticeText(payload.clientName, 200) || current.clientName;
+        changes.push("client");
+      }
+      if (payload.notes !== undefined) { next.notes = cleanNoticeText(payload.notes, 4000); changes.push("notes"); }
+      // Waiting on the client: who we wait for and what we asked. Follow-ups count from `since`.
+      if (payload.waitingClient !== undefined || (next.status === "waiting_client" && current.status !== "waiting_client")) {
+        const input = payload.waitingClient && typeof payload.waitingClient === "object" ? payload.waitingClient : {};
+        const email = String(input.email ?? current.waitingClient?.email ?? "").trim().toLowerCase();
+        if (next.status === "waiting_client" && !noticeTracker.validEmail(email)) {
+          sendJson(res, 400, { error: "Enter the client's email so the follow-ups know where to go." });
+          return;
+        }
+        const startsNow = current.status !== "waiting_client" || !current.waitingClient?.since;
+        next.waitingClient = {
+          email,
+          name: cleanNoticeText(input.name ?? current.waitingClient?.name, 120),
+          request: cleanNoticeText(input.request ?? current.waitingClient?.request, 2000),
+          since: startsNow ? today : current.waitingClient.since,
+        };
+        changes.push(startsNow ? "waiting on the client" : "client request updated");
+      }
+      // Leaving "waiting on client" (the client answered, or the notice moved on): drafts not
+      // sent are set aside, so none goes out late.
+      if (current.status === "waiting_client" && next.status !== "waiting_client") {
+        const at = new Date().toISOString();
+        next.followUps = (current.followUps || []).map((f) => (f.status === "draft" ? { ...f, status: "dismissed", dismissedAt: at, dismissedReason: "status changed" } : f));
+      }
+      next.updatedAt = new Date().toISOString();
+      next.history = [...(current.history || []), { at: next.updatedAt, by: req.user?.username || "", action: changes.join("; ") || "edited" }].slice(-50);
+      store.notices[index] = next;
+      writeNoticeStore(store);
+      appendAuditLog(req, "notice_tracker.updated", { tenantId, noticeId: id, changes });
+      sendJson(res, 200, { notice: publicNotice(next, today, noticeTracker.normalizeSettings(store.settings)) });
+      return;
+    }
+    // ---- client follow-ups: /:id/followups[/:followUpId[/send]] ----
+    if (parts[4] === "followups") {
+      const settings = noticeTracker.normalizeSettings(store.settings);
+      const followUps = Array.isArray(current.followUps) ? current.followUps : [];
+      const save = (notice, action) => {
+        notice.updatedAt = new Date().toISOString();
+        notice.history = [...(notice.history || []), { at: notice.updatedAt, by: req.user?.username || "", action }].slice(-50);
+        store.notices[index] = notice;
+        writeNoticeStore(store);
+        appendAuditLog(req, "notice_tracker.follow_up", { tenantId, noticeId: id, action });
+        sendJson(res, 200, { notice: publicNotice(notice, today, settings) });
+      };
+      if (req.method === "POST" && parts.length === 5) {
+        if (current.status !== "waiting_client" || !noticeTracker.validEmail(current.waitingClient?.email)) {
+          sendJson(res, 400, { error: "Set the notice to Waiting on client, with the client's email, first." });
+          return;
+        }
+        if (followUps.some((f) => f.status === "draft")) { sendJson(res, 409, { error: "A follow-up draft is already waiting for review." }); return; }
+        const plan = noticeTracker.nextFollowUp(current, settings, today) || { number: followUps.filter((f) => f.status === "sent").length + 1, daysLeft: current.dueDate ? noticeTracker.daysBetween(today, current.dueDate) : null };
+        save({ ...current, followUps: [...followUps, newFollowUpDraft(current, plan, false)] }, "follow-up drafted by hand");
+        return;
+      }
+      const fIndex = followUps.findIndex((f) => f.id === parts[5]);
+      if (fIndex === -1) { sendJson(res, 404, { error: "Follow-up not found." }); return; }
+      const followUp = followUps[fIndex];
+      const replace = (changes) => followUps.map((f, i) => (i === fIndex ? { ...f, ...changes } : f));
+      if (req.method === "PATCH" && parts.length === 6) {
+        if (followUp.status !== "draft") { sendJson(res, 409, { error: "Only a draft can be changed." }); return; }
+        const payload = await readJsonBody(req);
+        if (payload.status === "dismissed") { save({ ...current, followUps: replace({ status: "dismissed", dismissedAt: new Date().toISOString(), dismissedBy: req.user?.username || "" }) }, "follow-up discarded"); return; }
+        if (payload.status === "sent") { save({ ...current, followUps: replace({ status: "sent", sentAt: new Date().toISOString(), sentBy: req.user?.username || "", sentVia: "outside the app" }) }, "follow-up marked as sent"); return; }
+        const to = payload.to !== undefined ? String(payload.to).trim().toLowerCase() : followUp.to;
+        if (!noticeTracker.validEmail(to)) { sendJson(res, 400, { error: "Enter a valid email for the client." }); return; }
+        save({ ...current, followUps: replace({ to, subject: cleanNoticeText(payload.subject ?? followUp.subject, 300), body: cleanNoticeText(payload.body ?? followUp.body, 20000), editedAt: new Date().toISOString() }) }, "follow-up edited");
+        return;
+      }
+      if (req.method === "POST" && parts[6] === "send" && parts.length === 7) {
+        if (followUp.status !== "draft") { sendJson(res, 409, { error: "This follow-up was already sent or discarded." }); return; }
+        const payload = await readJsonBody(req);
+        const provider = payload.provider === "outlook" ? "outlook" : "gmail";
+        // What the preparer reviewed on screen is what goes out.
+        const reviewed = {
+          ...followUp,
+          to: payload.to !== undefined ? String(payload.to).trim().toLowerCase() : followUp.to,
+          subject: cleanNoticeText(payload.subject ?? followUp.subject, 300),
+          body: cleanNoticeText(payload.body ?? followUp.body, 20000),
+        };
+        if (!noticeTracker.validEmail(reviewed.to) || !reviewed.subject || !reviewed.body) { sendJson(res, 400, { error: "The follow-up needs the client's email, a subject and a body." }); return; }
+        try {
+          await sendFollowUpFromAccount(req.user?.username || "", provider, reviewed);
+        } catch (error) {
+          sendJson(res, error.statusCode || 502, { error: error.expose ? error.message : "The follow-up could not be sent.", code: error.code, purpose: error.purpose });
+          return;
+        }
+        save({ ...current, followUps: replace({ ...reviewed, status: "sent", sentAt: new Date().toISOString(), sentBy: req.user?.username || "", sentVia: provider }) }, `follow-up sent by ${provider === "outlook" ? "Outlook" : "Gmail"}`);
+        return;
+      }
+      sendJson(res, 404, { error: "Follow-up route not found." });
+      return;
+    }
+    if (req.method === "DELETE" && parts.length === 4) {
+      store.notices.splice(index, 1);
+      writeNoticeStore(store);
+      try { fsSync.unlinkSync(noticeFilePath(id)); } catch (_) { /* no file */ }
+      appendAuditLog(req, "notice_tracker.deleted", { tenantId, noticeId: id });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    sendJson(res, 404, { error: "Notice tracker route not found." });
+  } catch (error) {
+    sendJson(res, error.statusCode || 500, { error: error.expose ? error.message : "The notice tracker could not complete the request." });
+    if (!error.expose) console.warn("[Notices] Tracker request failed:", error.message);
+  }
+}
+
+/**
+ * Sends the reminders that are due today (one per notice per run) through the app's own mail
+ * sender, to each notice's assignee and the firm's administrators, and records them so they
+ * never repeat. With `noticeId`, only that notice (right after it is saved).
+ */
+/**
+ * Drafts the client follow-ups that are due (see lib/notice-tracker.js followUpDue). Drafts are
+ * only stored for review; nothing goes to the client from here. Returns what was drafted so the
+ * assignees can be told.
+ */
+function draftDueFollowUps({ tenantId: onlyTenant = "", noticeId = "" } = {}) {
+  const today = noticeTracker.todayIso();
+  const drafted = [];
+  for (const [tenantId, store] of noticeStoresByTenant()) {
+    if (onlyTenant && tenantId !== onlyTenant) continue;
+    const settings = noticeTracker.normalizeSettings(store.settings);
+    if (!store.notices.some((notice) => (!noticeId || notice.id === noticeId) && noticeTracker.followUpDue(notice, settings, today))) continue;
+    updateNoticeStoreOfTenant(tenantId, (fresh) => {
+      fresh.notices = fresh.notices.map((notice) => {
+        if (noticeId && notice.id !== noticeId) return notice;
+        const plan = noticeTracker.followUpDue(notice, settings, today);
+        if (!plan) return notice;
+        const draft = newFollowUpDraft(notice, plan, true);
+        const at = new Date().toISOString();
+        const next = {
+          ...notice,
+          followUps: [...(notice.followUps || []), draft],
+          updatedAt: at,
+          history: [...(notice.history || []), { at, by: "RAG Tax AI", action: `follow-up ${plan.number} drafted (every ${plan.interval} day${plan.interval === 1 ? "" : "s"} at this point)` }].slice(-50),
+        };
+        drafted.push({ tenantId, notice: next, followUp: draft, settings });
+        return next;
+      });
+    });
+  }
+  if (drafted.length) console.log(`[Notices] ${drafted.length} follow-up draft(s) ready for review.`);
+  return drafted;
+}
+
+async function runNoticeReminders({ tenantId: onlyTenant = "", noticeId = "" } = {}) {
+  if (noticeReminderRunning) return { sent: 0, busy: true };
+  noticeReminderRunning = true;
+  try {
+    const drafted = draftDueFollowUps({ tenantId: onlyTenant, noticeId });
+    if (!systemMailConfigured()) {
+      if (!noticeMailOffLogged) console.warn("[Notices] Reminder emails are off: the app's mail sender (password reset transport) is not configured.");
+      noticeMailOffLogged = true;
+      return { sent: 0, drafted: drafted.length, mailOff: true };
+    }
+    const users = getAuthUsers();
+    const today = noticeTracker.todayIso();
+    let sent = 0;
+    // The assignee hears that a draft waits for review (the admins only when nobody is assigned).
+    for (const { tenantId, notice, followUp, settings } of drafted) {
+      const mail = noticeTracker.followUpReadyEmail(notice, followUp, APP_PUBLIC_ORIGIN);
+      for (const to of noticeTracker.reminderRecipients(notice, { ...settings, notifyAssignee: true, notifyFirmAdmins: !notice.assignee || notice.assignee.type === "none" }, users, tenantId)) {
+        try { await sendSystemMail({ to, subject: mail.subject, bodyText: mail.bodyText }); sent += 1; }
+        catch (error) { console.warn(`[Notices] Follow-up notice to one recipient failed for notice ${notice.id}: ${error.message}`); }
+      }
+    }
+    for (const [tenantId, store] of noticeStoresByTenant()) {
+      if (onlyTenant && tenantId !== onlyTenant) continue;
+      const settings = noticeTracker.normalizeSettings(store.settings);
+      const delivered = new Map();
+      for (const notice of store.notices) {
+        if (noticeId && notice.id !== noticeId) continue;
+        const reminder = noticeTracker.reminderFor(notice, settings, today);
+        if (!reminder) continue;
+        const recipients = noticeTracker.reminderRecipients(notice, settings, users, tenantId);
+        if (!recipients.length) continue;
+        const mail = noticeTracker.reminderEmail(notice, reminder, APP_PUBLIC_ORIGIN);
+        let count = 0;
+        for (const to of recipients) {
+          try { await sendSystemMail({ to, subject: mail.subject, bodyText: mail.bodyText }); count += 1; }
+          catch (error) { console.warn(`[Notices] Reminder to one recipient failed for notice ${notice.id}: ${error.message}`); }
+        }
+        if (count) { delivered.set(notice.id, reminder); sent += count; }
+      }
+      if (delivered.size) {
+        const at = new Date().toISOString();
+        updateNoticeStoreOfTenant(tenantId, (fresh) => {
+          fresh.notices = fresh.notices.map((notice) => (delivered.has(notice.id) ? noticeTracker.markReminderSent(notice, delivered.get(notice.id), at, settings) : notice));
+        });
+      }
+    }
+    if (sent) console.log(`[Notices] ${sent} reminder email(s) sent.`);
+    return { sent };
+  } finally {
+    noticeReminderRunning = false;
+  }
+}
+
 async function handleDiagnostics(req, res) {
   const payload = await readJsonBody(req);
   const apiKey = String(process.env.ANTHROPIC_API_KEY || "").trim();
@@ -17222,7 +17774,7 @@ function buildNoticeSystemPrompt() {
     "- FBAR/international notices â€” flag for specialist review",
     "",
     "OUTPUT FORMAT â€” respond ONLY with valid JSON inside ```json fences:",
-    '{"noticeType":"string â€” e.g. CP2000, Letter 531, State audit","issuingAuthority":"IRS / [State] Department of Revenue / etc.","taxYearAtIssue":"YYYY","amountAtIssue":"string â€” dollar amount or Not stated","responseDeadline":"string â€” exact date or XX days from notice date","urgencyLevel":"CRITICAL / HIGH / MEDIUM / LOW","summary":"string â€” 2-3 sentence plain-English summary of what the notice is about","analysis":"string â€” is the notice correct, incorrect, or partially incorrect? explain","immediateActions":["string","string"],"responseLetter":"string â€” complete draft letter, ready for CPA letterhead","enclosures":["string","string"],"internalNotes":"string â€” notes for the preparer, not for the client","deadlineWarning":"string â€” if deadline is within 30 days, say so explicitly"}',
+    '{"noticeType":"string â€” e.g. CP2000, Letter 531, State audit","issuingAuthority":"IRS / [State] Department of Revenue / etc.","taxYearAtIssue":"YYYY","amountAtIssue":"string â€” dollar amount or Not stated","taxpayerName":"string - the taxpayer or entity name printed on the notice","noticeDate":"YYYY-MM-DD - the date printed on the notice, or empty if none","responseDueDate":"YYYY-MM-DD - the respond-by or pay-by date printed on the notice, or empty if the notice prints none (do not compute it)","responseDeadline":"string â€” exact date or XX days from notice date","urgencyLevel":"CRITICAL / HIGH / MEDIUM / LOW","summary":"string â€” 2-3 sentence plain-English summary of what the notice is about","analysis":"string â€” is the notice correct, incorrect, or partially incorrect? explain","immediateActions":["string","string"],"responseLetter":"string â€” complete draft letter, ready for CPA letterhead","enclosures":["string","string"],"internalNotes":"string â€” notes for the preparer, not for the client","deadlineWarning":"string â€” if deadline is within 30 days, say so explicitly"}',
   ].join("\n");
 }
 
@@ -18413,7 +18965,7 @@ async function serveWebManifest(req, res) {
  * /data/*.json (every firm's users and clients) or /.env, and /assets/ — served without a
  * session — let an encoded "../" (/assets/..%2Fpackage.json) climb out of the folder.
  */
-const PUBLIC_ROOT_FILES = new Set(["/index.html", "/app.js", "/microsoft.js", "/styles.css", "/microsoft.css", "/landing.html"]);
+const PUBLIC_ROOT_FILES = new Set(["/index.html", "/app.js", "/microsoft.js", "/notice-tracker-ui.js", "/styles.css", "/microsoft.css", "/landing.html"]);
 const PUBLIC_ASSETS_DIR = path.join(ROOT, "assets");
 
 /** The file on disk for a static URL path, or "" when it is not one of the public files. */
