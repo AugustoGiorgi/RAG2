@@ -14811,16 +14811,41 @@ function noticeTenantOf(req) {
   return String(req.user?.tenantId || DEFAULT_TENANT_ID);
 }
 
-function canEditNoticeSettings(req) {
-  return req.user?.role === "admin" || req.user?.role === "firm_admin";
+/**
+ * A user with no firm (the default tenant) works alone in the Notice Tracker: they see only the
+ * notices they saved or that are assigned to them, only their own clients, and only themselves
+ * to assign to. The default tenant holds people from different companies (prospects testing the
+ * app, reviewers), so sharing it as if it were one firm exposed one person's notices and clients
+ * to another. The app's global admin still sees everything.
+ */
+function noticeSoloUser(req) {
+  return noticeTenantOf(req) === DEFAULT_TENANT_ID && req.user?.role !== "admin";
 }
 
-/** A notice is assigned to a user of the same firm or to any email address. */
-function resolveNoticeAssignee(input, tenantId) {
+function noticeVisibleTo(req, notice) {
+  if (!noticeSoloUser(req)) return true;
+  const me = req.user?.username || "";
+  return Boolean(me) && (notice.createdBy === me || (notice.assignee?.type === "user" && notice.assignee.username === me));
+}
+
+/** The clients a user may attach a notice to: their firm's, or only their own without a firm. */
+function noticeClientAllowed(req, client) {
+  if (!client || !canAccessOwner(req, clientOwner(client))) return false;
+  return !noticeSoloUser(req) || clientOwner(client) === req.user?.username;
+}
+
+function canEditNoticeSettings(req) {
+  if (req.user?.role === "admin") return true;
+  return req.user?.role === "firm_admin" && noticeTenantOf(req) !== DEFAULT_TENANT_ID;
+}
+
+/** A notice is assigned to a user of the same firm (only oneself without a firm) or to any email. */
+function resolveNoticeAssignee(input, tenantId, req = null) {
   const value = input && typeof input === "object" ? input : {};
   if (value.type === "user" && value.username) {
+    const solo = req ? noticeSoloUser(req) : tenantId === DEFAULT_TENANT_ID;
     const user = getAuthUsers().find((candidate) => candidate.username === String(value.username) && String(candidate.tenantId || DEFAULT_TENANT_ID) === tenantId);
-    if (!user) throw Object.assign(new Error("That user is not part of your firm."), { statusCode: 400, expose: true });
+    if (!user || (solo && user.username !== req?.user?.username)) throw Object.assign(new Error("That user is not part of your firm."), { statusCode: 400, expose: true });
     return { type: "user", username: user.username, name: user.displayName || user.username, email: user.email || "" };
   }
   if (value.type === "email") {
@@ -14860,7 +14885,7 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
     if (req.method === "GET" && parts.length === 3) {
       const store = readNoticeStore();
       sendJson(res, 200, {
-        notices: store.notices.map((notice) => publicNotice(notice, today, noticeTracker.normalizeSettings(store.settings))),
+        notices: store.notices.filter((notice) => noticeVisibleTo(req, notice)).map((notice) => publicNotice(notice, today, noticeTracker.normalizeSettings(store.settings))),
         settings: noticeTracker.normalizeSettings(store.settings),
         canEditSettings: canEditNoticeSettings(req),
         remindersReady: systemMailConfigured(),
@@ -14868,9 +14893,17 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
       });
       return;
     }
+    if (req.method === "GET" && parts[3] === "clients" && parts.length === 4) {
+      const clients = Object.values(readDb().clients || {})
+        .filter((client) => noticeClientAllowed(req, client))
+        .map((client) => ({ id: client.id, name: client.name || "Unnamed client", email: client.email || client.contactEmail || client.clientEmail || client.primaryEmail || "" }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      sendJson(res, 200, { clients });
+      return;
+    }
     if (req.method === "GET" && parts[3] === "assignees" && parts.length === 4) {
       const users = getAuthUsers()
-        .filter((user) => String(user.tenantId || DEFAULT_TENANT_ID) === tenantId)
+        .filter((user) => String(user.tenantId || DEFAULT_TENANT_ID) === tenantId && (!noticeSoloUser(req) || user.username === req.user?.username))
         .map((user) => ({ username: user.username, name: user.displayName || user.username, email: user.email || "", role: user.role }))
         .sort((a, b) => a.name.localeCompare(b.name));
       sendJson(res, 200, { users });
@@ -14878,7 +14911,7 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
     }
     if (req.method === "GET" && parts[3] === "export.xlsx" && parts.length === 4) {
       const ExcelJS = require("exceljs");
-      const rows = noticeTracker.exportRows(readNoticeStore().notices, today, origin);
+      const rows = noticeTracker.exportRows(readNoticeStore().notices.filter((notice) => noticeVisibleTo(req, notice)), today, origin);
       const workbook = new ExcelJS.Workbook();
       const sheet = workbook.addWorksheet("Notices");
       sheet.columns = [
@@ -14928,13 +14961,13 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
       let clientName = cleanNoticeText(payload.clientName, 200);
       if (clientId) {
         const client = readDb().clients[clientId];
-        if (!client || !canAccessOwner(req, clientOwner(client))) { sendJson(res, 404, { error: "Client not found." }); return; }
+        if (!noticeClientAllowed(req, client)) { sendJson(res, 404, { error: "Client not found." }); return; }
         clientName = client.name || clientName;
       } else {
         clientId = "";
         clientName = clientName || cleanNoticeText(analysis.taxpayerName, 200);
       }
-      const assignee = resolveNoticeAssignee(payload.assignee, tenantId);
+      const assignee = resolveNoticeAssignee(payload.assignee, tenantId, req);
       const noticeType = cleanNoticeText(analysis.noticeType, 160);
       const noticeDate = noticeTracker.parseDate(analysis.noticeDate);
       const due = noticeTracker.computeDueDate({ noticeType, noticeDate, printedDueDate: analysis.responseDueDate || analysis.responseDeadline });
@@ -14987,7 +15020,7 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
     if (!id) { sendJson(res, 404, { error: "Notice tracker route not found." }); return; }
     const store = readNoticeStore();
     const index = store.notices.findIndex((notice) => notice.id === id);
-    if (index === -1) { sendJson(res, 404, { error: "Notice not found." }); return; }
+    if (index === -1 || !noticeVisibleTo(req, store.notices[index])) { sendJson(res, 404, { error: "Notice not found." }); return; }
     const current = store.notices[index];
     if (req.method === "GET" && parts[4] === "file" && parts.length === 5) {
       if (!current.file?.stored) { sendJson(res, 404, { error: "This notice has no file." }); return; }
@@ -15013,7 +15046,7 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
         if (!noticeTracker.STATUSES.includes(payload.status)) { sendJson(res, 400, { error: "Unknown status." }); return; }
         if (payload.status !== current.status) { next.status = payload.status; changes.push(`status: ${payload.status}`); }
       }
-      if (payload.assignee !== undefined) { next.assignee = resolveNoticeAssignee(payload.assignee, tenantId); changes.push("assignee"); }
+      if (payload.assignee !== undefined) { next.assignee = resolveNoticeAssignee(payload.assignee, tenantId, req); changes.push("assignee"); }
       if (payload.dueDate !== undefined) {
         const dueDate = noticeTracker.parseDate(payload.dueDate);
         if (payload.dueDate && !dueDate) { sendJson(res, 400, { error: "Enter the due date as MM/DD/YYYY." }); return; }
@@ -15025,7 +15058,7 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
       if (payload.clientId !== undefined) {
         const clientId = cleanNoticeText(payload.clientId, 80);
         const client = clientId ? readDb().clients[clientId] : null;
-        if (clientId && (!client || !canAccessOwner(req, clientOwner(client)))) { sendJson(res, 404, { error: "Client not found." }); return; }
+        if (clientId && !noticeClientAllowed(req, client)) { sendJson(res, 404, { error: "Client not found." }); return; }
         next.clientId = clientId;
         next.clientName = client?.name || cleanNoticeText(payload.clientName, 200) || current.clientName;
         changes.push("client");
@@ -15059,6 +15092,11 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
       store.notices[index] = next;
       writeNoticeStore(store);
       appendAuditLog(req, "notice_tracker.updated", { tenantId, noticeId: id, changes });
+      // A due date set to today, or a notice reassigned or reopened, gets its reminder now
+      // instead of at the next hourly run.
+      if (payload.dueDate !== undefined || payload.assignee !== undefined || payload.status !== undefined) {
+        runNoticeReminders({ tenantId, noticeId: id }).catch((error) => console.warn("[Notices] Immediate reminder failed:", error.message));
+      }
       sendJson(res, 200, { notice: publicNotice(next, today, noticeTracker.normalizeSettings(store.settings)) });
       return;
     }
@@ -15143,6 +15181,15 @@ async function handleNoticeTrackerApi(req, res, requestUrl) {
  * never repeat. With `noticeId`, only that notice (right after it is saved).
  */
 /**
+ * A firm's settings for the automatic run. Users with no firm work alone, so their notices never
+ * notify "the firm administrators" of the default tenant, who are not their firm.
+ */
+function noticeRunSettings(tenantId, store) {
+  const settings = noticeTracker.normalizeSettings(store.settings);
+  return tenantId === DEFAULT_TENANT_ID ? { ...settings, notifyFirmAdmins: false } : settings;
+}
+
+/**
  * Drafts the client follow-ups that are due (see lib/notice-tracker.js followUpDue). Drafts are
  * only stored for review; nothing goes to the client from here. Returns what was drafted so the
  * assignees can be told.
@@ -15152,7 +15199,7 @@ function draftDueFollowUps({ tenantId: onlyTenant = "", noticeId = "" } = {}) {
   const drafted = [];
   for (const [tenantId, store] of noticeStoresByTenant()) {
     if (onlyTenant && tenantId !== onlyTenant) continue;
-    const settings = noticeTracker.normalizeSettings(store.settings);
+    const settings = noticeRunSettings(tenantId, store);
     if (!store.notices.some((notice) => (!noticeId || notice.id === noticeId) && noticeTracker.followUpDue(notice, settings, today))) continue;
     updateNoticeStoreOfTenant(tenantId, (fresh) => {
       fresh.notices = fresh.notices.map((notice) => {
@@ -15192,14 +15239,14 @@ async function runNoticeReminders({ tenantId: onlyTenant = "", noticeId = "" } =
     // The assignee hears that a draft waits for review (the admins only when nobody is assigned).
     for (const { tenantId, notice, followUp, settings } of drafted) {
       const mail = noticeTracker.followUpReadyEmail(notice, followUp, APP_PUBLIC_ORIGIN);
-      for (const to of noticeTracker.reminderRecipients(notice, { ...settings, notifyAssignee: true, notifyFirmAdmins: !notice.assignee || notice.assignee.type === "none" }, users, tenantId)) {
+      for (const to of noticeTracker.reminderRecipients(notice, { ...settings, notifyAssignee: true, notifyFirmAdmins: settings.notifyFirmAdmins && (!notice.assignee || notice.assignee.type === "none") }, users, tenantId)) {
         try { await sendSystemMail({ to, subject: mail.subject, bodyText: mail.bodyText }); sent += 1; }
         catch (error) { console.warn(`[Notices] Follow-up notice to one recipient failed for notice ${notice.id}: ${error.message}`); }
       }
     }
     for (const [tenantId, store] of noticeStoresByTenant()) {
       if (onlyTenant && tenantId !== onlyTenant) continue;
-      const settings = noticeTracker.normalizeSettings(store.settings);
+      const settings = noticeRunSettings(tenantId, store);
       const delivered = new Map();
       for (const notice of store.notices) {
         if (noticeId && notice.id !== noticeId) continue;

@@ -56,8 +56,10 @@ window.NoticeTracker = (() => {
   // ---- the analysis form: client and assignee ------------------------------------------
 
   async function loadOptions() {
+    // Both lists come from the tracker, which applies the firm rule: the firm's clients and
+    // users, or only one's own without a firm.
     const [clients, users] = await Promise.all([
-      fetch(`${API_BASE_URL}/api/clients`).then((r) => r.json()).catch(() => ({ clients: [] })),
+      api("/clients").catch(() => ({ clients: [] })),
       api("/assignees").catch(() => ({ users: [] })),
     ]);
     state.clients = Array.isArray(clients.clients) ? clients.clients : [];

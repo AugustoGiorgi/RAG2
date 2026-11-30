@@ -44,6 +44,10 @@ before(async () => {
       { username: "prep_a", passwordHash: hash, role: "user", displayName: "Prep A", email: "prep.a@firm-a.example", tenantId: "firm-a", active: true },
       { username: "boss_a", passwordHash: hash, role: "firm_admin", displayName: "Boss A", email: "boss.a@firm-a.example", tenantId: "firm-a", active: true },
       { username: "prep_b", passwordHash: hash, role: "user", displayName: "Prep B", email: "prep.b@firm-b.example", tenantId: "firm-b", active: true },
+      // Sin firma (tenant por defecto): gente de distintas empresas que no se tiene que ver.
+      { username: "solo_1", passwordHash: hash, role: "user", displayName: "Solo One", email: "one@solo.example", tenantId: "rag-tax-ai", active: true },
+      { username: "solo_2", passwordHash: hash, role: "user", displayName: "Solo Two", email: "two@solo.example", tenantId: "rag-tax-ai", active: true },
+      { username: "solo_admin", passwordHash: hash, role: "firm_admin", displayName: "Default Firm Admin", email: "fa@solo.example", tenantId: "rag-tax-ai", active: true },
     ],
     budgetGroups: [],
   }));
@@ -60,7 +64,7 @@ before(async () => {
     try { if ((await fetch(`${BASE}/login`)).status === 200) break; } catch (_) { /* booting */ }
     await new Promise((r) => setTimeout(r, 300));
   }
-  for (const user of ["prep_a", "boss_a", "prep_b"]) await login(user);
+  for (const user of ["prep_a", "boss_a", "prep_b", "solo_1", "solo_2", "solo_admin"]) await login(user);
 }, { timeout: 75000 });
 
 after(() => {
@@ -131,4 +135,27 @@ test("borrar quita el notice y su archivo", async () => {
   assert.strictEqual((await api("boss_a", "DELETE", `/api/notices/tracker/${noticeId}`)).status, 200);
   assert.strictEqual(fs.existsSync(path.join(dataDir, "notice-files", `${noticeId}.json`)), false);
   assert.strictEqual((await api("prep_a", "GET", "/api/notices/tracker")).json.notices.length, 0);
+});
+
+test("sin firma, cada uno trabaja solo: sus notices, sus clientes y solo el en Assign to", async () => {
+  const clientOf2 = await api("solo_2", "POST", "/api/clients", { name: "Solo Two Client" });
+  assert.strictEqual(clientOf2.status, 200, clientOf2.text);
+  const client2 = clientOf2.json.client || clientOf2.json;
+  const clientOf1 = await api("solo_1", "POST", "/api/clients", { name: "Solo One Client" });
+  assert.deepStrictEqual((await api("solo_1", "GET", "/api/notices/tracker/clients")).json.clients.map((c) => c.name), ["Solo One Client"]);
+  assert.deepStrictEqual((await api("solo_1", "GET", "/api/notices/tracker/assignees")).json.users.map((u) => u.username), ["solo_1"]);
+  // No puede guardar un notice con el cliente de otro ni asignarselo a otro.
+  assert.strictEqual((await api("solo_1", "POST", "/api/notices/tracker", { clientId: client2.id, analysis: { noticeType: "CP14" } })).status, 404);
+  assert.strictEqual((await api("solo_1", "POST", "/api/notices/tracker", { assignee: { type: "user", username: "solo_2" }, analysis: { noticeType: "CP14" } })).status, 400);
+  const mine = await api("solo_1", "POST", "/api/notices/tracker", { clientId: (clientOf1.json.client || clientOf1.json).id, assignee: { type: "user", username: "solo_1" }, analysis: { noticeType: "CP2000", noticeDate: "2026-11-02" } });
+  assert.strictEqual(mine.status, 200, mine.text);
+  const id = mine.json.notice.id;
+  // El otro usuario sin firma, y el firm_admin del tenant por defecto, no lo ven ni lo tocan.
+  for (const other of ["solo_2", "solo_admin"]) {
+    assert.strictEqual((await api(other, "GET", "/api/notices/tracker")).json.notices.length, 0, other);
+    assert.strictEqual((await api(other, "PATCH", `/api/notices/tracker/${id}`, { status: "resolved" })).status, 404, other);
+    assert.strictEqual((await api(other, "GET", `/api/notices/tracker/${id}/file`)).status, 404, other);
+  }
+  assert.strictEqual((await api("solo_admin", "PUT", "/api/notices/tracker/settings", { reminderDays: [1] })).status, 403, "sin firma no hay administrador de firma");
+  assert.strictEqual((await api("solo_1", "GET", "/api/notices/tracker")).json.notices.length, 1);
 });
